@@ -1,6 +1,6 @@
 # WorkQueue Worker (TypeScript)
 
-Reliable worker consuming tasks from Redis lists using the BRPOPLPUSH pattern. Includes retries with exponential backoff, delayed scheduling via Sorted Set, crash recovery for stuck tasks, and a small dashboard.
+Reliable worker consuming tasks from Redis lists using the BLMOVE (formerly BRPOPLPUSH) pattern. Includes retries with exponential backoff, delayed scheduling via Sorted Set, crash recovery for stuck tasks, and a small dashboard.
 
 ## Prerequisites
 - Node.js 20+
@@ -13,7 +13,7 @@ npm install
 npm run dev
 ```
 
-Stop with Ctrl+C. Graceful shutdown unblocks BRPOPLPUSH and waits for loops to exit.
+Stop with Ctrl+C. Graceful shutdown unblocks BLMOVE and waits for loops to exit.
 
 ## HTTP Endpoints
 - `GET http://localhost:8081/metrics` → `{ concurrency, active_loops, jobs_done, jobs_failed, jobs_retried, queue_* }`
@@ -29,5 +29,7 @@ Stop with Ctrl+C. Graceful shutdown unblocks BRPOPLPUSH and waits for loops to e
 - `WORKER_CONCURRENCY`: Number of worker loops per process (default `4`)
 
 ## Notes on Reliability
+- Delivery is at-least-once. Moving a task out of `queue:processing` (to `queue:delayed` or `queue:dead_letter`) runs as one Lua script that first checks the entry is still there, so a crash cannot drop a task and the worker and the stuck-task recovery loop cannot both reschedule it. A task that outlives `PROCESSING_TIMEOUT_MS` while still running can be retried while the first attempt finishes, so handlers should be idempotent.
+- Requires Redis 6.2+ for `BLMOVE`.
 - Removal and JSON serialization can race in rare cases. For production, prefer ID-only lists with task metadata in `task:<id>` hashes. This avoids JSON matching issues and enables atomic updates (HSET) for `startedAt` and status.
 - Global metrics are stored in Redis counters (e.g., `metrics:jobs_done`) to aggregate across replicas; the `/metrics` endpoint also exposes per-process counters for quick debugging.

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { analyzeFailure } from './ai/analyzer';
+import { registerScripts, SettleMode } from './scripts';
 
 dotenv.config();
 
@@ -18,7 +19,7 @@ const PROCESSING_SCAN_INTERVAL_MS = Number(process.env.PROCESSING_SCAN_INTERVAL_
 const CONCURRENCY = Number(process.env.WORKER_CONCURRENCY || 3);
 const BRPOP_TIMEOUT = Number(process.env.BRPOP_TIMEOUT || 1); // seconds
 
-const redis = new Redis(REDIS_URL);
+const redis = registerScripts(new Redis(REDIS_URL));
 redis.on('error', err => logger.error({ err }, 'redis_error'));
 redis.on('connect', () => logger.info('redis_connected'));
 redis.on('reconnecting', () => logger.warn('redis_reconnecting'));
@@ -96,6 +97,15 @@ function backoffMs(retryCount: number, base = 2000, max = 60_000, jitterRatio = 
   return Math.round(capped + jitter);
 }
 
+// Atomically take a task off the processing list and reschedule or dead-letter it.
+// Returns false if another worker or the recovery loop already settled this entry.
+async function settleTask(taskKey: string, raw: string, serialized: string, mode: SettleMode,
+                          nextRun: number, retries: number, lastError: string) {
+  const settled = await redis.settleTask('queue:processing', 'queue:delayed', 'queue:dead_letter', taskKey,
+    raw, serialized, mode, nextRun, retries, lastError);
+  return settled === 1;
+}
+
 // Worker loop - each loop competes for tasks
 async function workerLoop(loopId: number) {
   logger.info({ loopId }, 'worker_loop_start');
@@ -103,8 +113,8 @@ async function workerLoop(loopId: number) {
 
   while (running) {
     try {
-      // BRPOPLPUSH: pending -> processing (blocking)
-      const raw = await redis.brpoplpush('queue:pending', 'queue:processing', BRPOP_TIMEOUT);
+      // BLMOVE: pending -> processing (blocking), replaces the deprecated BRPOPLPUSH
+      const raw = await redis.blmove('queue:pending', 'queue:processing', 'RIGHT', 'LEFT', BRPOP_TIMEOUT);
       if (!raw) continue;
 
       let task: Task;
@@ -136,16 +146,16 @@ async function workerLoop(loopId: number) {
       try {
         await processTask(task);
 
-        // remove from processing list
-        await redis.lrem('queue:processing', 1, raw);
-
         // Calculate latency and mark completed
         const completedAt = Date.now();
         const latencyMs = task.createdAt ? completedAt - task.createdAt : 0;
 
-        // mark completed in hash and set TTL for cleanup
-        await redis.hset(taskKey, 'status', 'completed', 'completedAt', String(completedAt), 'latencyMs', String(latencyMs));
-        await redis.expire(taskKey, 7 * 24 * 60 * 60); // 7 days
+        // remove from processing list and mark completed (with TTL for cleanup) in one transaction
+        await redis.multi()
+          .lrem('queue:processing', 1, raw)
+          .hset(taskKey, 'status', 'completed', 'completedAt', String(completedAt), 'latencyMs', String(latencyMs))
+          .expire(taskKey, 7 * 24 * 60 * 60) // 7 days
+          .exec();
 
         // Store latency sample for percentile calculation
         if (latencyMs > 0) {
@@ -169,49 +179,34 @@ async function workerLoop(loopId: number) {
         const errMsg = (err instanceof Error) ? err.message : String(err);
         logger.error({ loopId, taskId: task.id, err: errMsg }, 'task_processor_error');
 
-        // Update retries in hash atomically
-        const newRetries = await redis.hincrby(taskKey, 'retries', 1);
-        await redis.hset(taskKey, 'lastError', errMsg);
-
+        const newRetries = Number((await redis.hget(taskKey, 'retries')) ?? task.retries ?? 0) + 1;
         const max = Number((await redis.hget(taskKey, 'maxRetries')) ?? task.maxRetries ?? MAX_RETRIES);
 
-        // remove from processing list (we only remove one occurrence)
-        await redis.lrem('queue:processing', 1, raw);
+        const updatedTask: Task = {
+          ...task,
+          retries: newRetries,
+          lastError: errMsg,
+          startedAt: null
+        };
+        const serialized = serializeTask(updatedTask);
+        const mode: SettleMode = newRetries <= max ? 'retry' : 'dead';
 
-        if (newRetries <= max) {
+        // processing -> delayed (or dead letter) in one atomic step, so a crash here cannot drop the task
+        const settled = await settleTask(taskKey, raw, serialized, mode, Date.now() + backoffMs(newRetries), newRetries, errMsg);
+        if (!settled) {
+          logger.warn({ loopId, taskId: task.id }, 'task_already_settled');
+          continue;
+        }
+
+        if (mode === 'retry') {
           jobsRetriedLocal += 1;
           await redis.incr('metrics:jobs_retried');
-
-          // Build updated serialized task (for scheduling)
-          const updatedTask: Task = {
-            ...task,
-            retries: newRetries,
-            lastError: errMsg,
-            startedAt: null
-          };
-
-          const nextRun = Date.now() + backoffMs(newRetries);
-          const serialized = serializeTask(updatedTask);
-          await redis.zadd('queue:delayed', nextRun, serialized);
-
-          // Update 'data' in hash to latest serialized form for visibility
-          await redis.hset(taskKey, 'data', serialized, 'status', 'scheduled');
           logger.warn({ loopId, taskId: task.id, retries: newRetries }, 'scheduled_retry');
         } else {
-          // Exhausted - move to DLQ
-          const exhaustedTask = {
-            ...task,
-            retries: newRetries,
-            lastError: errMsg,
-            startedAt: null
-          };
-          const serialized = serializeTask(exhaustedTask);
-          await redis.lpush('queue:dead_letter', serialized);
-          await redis.hset(taskKey, 'status', 'failed', 'lastError', errMsg);
           await redis.incr('metrics:jobs_dead_letter');
 
           // Trigger AI analysis asynchronously
-          analyzeFailure(redis, exhaustedTask).catch(err =>
+          analyzeFailure(redis, updatedTask).catch(err =>
             logger.error({ err, taskId: task.id }, 'ai_analysis_failed')
           );
 
@@ -418,15 +413,10 @@ const server = app.listen(PORT, () => {
 
 // delay mover: move due jobs from delayed -> pending
 async function processDelayedBatch(limit = 100) {
-  const now = Date.now();
-  const items = await redis.zrangebyscore('queue:delayed', '-inf', now, 'LIMIT', 0, limit);
-  if (items.length === 0) return;
-  for (const raw of items) {
-    // move back to pending and remove from delayed
-    await redis.rpush('queue:pending', raw);
-    await redis.zrem('queue:delayed', raw);
-  }
-  logger.info({ moved: items.length }, 'delayed_to_pending');
+  // atomic, so several workers can scan the delayed set without enqueuing a task twice
+  const moved = await redis.moveDueTasks('queue:delayed', 'queue:pending', Date.now(), limit);
+  if (moved === 0) return;
+  logger.info({ moved }, 'delayed_to_pending');
 }
 
 setInterval(() => {
@@ -453,43 +443,27 @@ async function recoverProcessing(limit = 1000) {
     const startedAt = Number(startedAtStr);
     if (Number.isNaN(startedAt) || (now - startedAt) < timeout) continue;
 
-    // try to remove the stale entry (race-safe guard)
-    const removed = await redis.lrem('queue:processing', 1, raw);
-    if (removed === 0) continue; // lost race
-
-    // mark as timed out and schedule retry or DLQ
-    await redis.hincrby(key, 'retries', 1);
-    await redis.hset(key, 'lastError', 'processing_timeout');
-
-    const newRetries = Number(await redis.hget(key, 'retries') ?? 0);
+    const newRetries = Number(await redis.hget(key, 'retries') ?? parsed.retries ?? 0) + 1;
     const max = Number(await redis.hget(key, 'maxRetries') ?? MAX_RETRIES);
 
-    if (newRetries <= max) {
-      const nextRun = Date.now() + backoffMs(newRetries);
-      const data = await redis.hget(key, 'data') || raw;
-      // update the serialized task (with updated retries)
-      let taskObj: Task;
-      try {
-        taskObj = JSON.parse(data);
-      } catch { taskObj = parsed; }
-      taskObj.retries = newRetries;
-      taskObj.lastError = 'processing_timeout';
-      taskObj.startedAt = null;
-      const serialized = serializeTask(taskObj);
-      await redis.zadd('queue:delayed', nextRun, serialized);
-      await redis.hset(key, 'data', serialized, 'status', 'scheduled');
+    // build the updated serialized task (with updated retries)
+    const data = await redis.hget(key, 'data') || raw;
+    let taskObj: Task;
+    try { taskObj = JSON.parse(data); } catch { taskObj = parsed; }
+    taskObj.retries = newRetries;
+    taskObj.lastError = 'processing_timeout';
+    taskObj.startedAt = null;
+    const serialized = serializeTask(taskObj);
+    const mode: SettleMode = newRetries <= max ? 'retry' : 'dead';
+
+    // the settle script doubles as the race guard: it does nothing if the entry is already gone
+    const settled = await settleTask(key, raw, serialized, mode, Date.now() + backoffMs(newRetries), newRetries, 'processing_timeout');
+    if (!settled) continue; // lost race
+
+    if (mode === 'retry') {
       await redis.incr('metrics:jobs_recovered');
       recovered++;
     } else {
-      const data = await redis.hget(key, 'data') || raw;
-      let taskObj: Task;
-      try { taskObj = JSON.parse(data); } catch { taskObj = parsed; }
-      taskObj.retries = newRetries;
-      taskObj.startedAt = null;
-      taskObj.lastError = 'processing_timeout';
-      const serialized = serializeTask(taskObj);
-      await redis.lpush('queue:dead_letter', serialized);
-      await redis.hset(key, 'status', 'failed', 'lastError', 'processing_timeout');
       await redis.incr('metrics:jobs_dead_letter');
       sentToDlq++;
     }

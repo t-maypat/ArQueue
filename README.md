@@ -5,16 +5,18 @@
 ![Node.js](https://img.shields.io/badge/Node.js-20+-339933?logo=node.js&logoColor=white)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
 
-A fault-tolerant, Redis-backed distributed task queue with AI-powered failure analysis. <br>
-last run - **5,000+ jobs/min throughput**, **p95 latency of 35ms**, and **zero job loss** guarantees.
+A fault-tolerant, Redis-backed task queue with at-least-once delivery and AI-powered failure analysis. <br>
+Every move between queues (pending → processing → delayed / dead letter) is a single atomic Redis operation, so a worker crash leaves a task where another worker can pick it up.
 
 ## Performance Metrics
 
+Measured on one machine with the built-in benchmark tasks, which simulate work with a 25–50ms sleep. The numbers show queue overhead, not real workloads.
+
 | Metric | Value | Conditions |
 |--------|-------|------------|
-| **Throughput** | 5,400+ jobs/min | 10 concurrent workers |
+| **Throughput** | 5,400+ jobs/min | 10 concurrent worker loops, simulated tasks |
 | **p95 Latency** | 35ms | Unloaded, single task |
-| **Job Loss Rate** | 0% | Verified under chaos testing |
+| **Jobs lost** | 0 of 1,000 | `benchmark chaos` (it does not kill workers itself; do that by hand mid-run for a crash test) |
 | **Burst Handling** | 500 jobs in 5.5s | Peak queue depth 281 |
 <!--| **LLM Analysis** | ~xs response | Gemini/OpenAI/Anthropic/Ollama | -->
 
@@ -25,7 +27,8 @@ last run - **5,000+ jobs/min throughput**, **p95 latency of 35ms**, and **zero j
 ## Key Features
 
 ### Core Queue
-- **Reliable Dequeue**: `BRPOPLPUSH` pattern ensures no message loss
+- **Reliable Dequeue**: `BLMOVE` hands each task from pending to a processing list in one step
+- **Atomic Settling**: Lua scripts move a failed task to the delayed set or dead letter queue in one step, and the delayed → pending mover is safe to run on many workers at once
 - **Retry with Backoff**: Exponential backoff + jitter prevents thundering herd
 - **Delayed Scheduling**: Redis ZSET for scheduled retries
 - **Dead Letter Queue**: Failed tasks preserved for analysis
@@ -35,7 +38,7 @@ last run - **5,000+ jobs/min throughput**, **p95 latency of 35ms**, and **zero j
 - **Concurrent Workers**: Configurable worker loops per process
 - **Idempotent Processing**: Deduplication via idempotency keys
 - **Backpressure**: Automatic throttling when queue depth exceeds threshold
-- **Zero Job Loss**: Verified through chaos testing
+- **At-Least-Once Delivery**: A task whose worker dies is recovered after `PROCESSING_TIMEOUT_MS` and retried, so handlers should be idempotent (a slow task can occasionally run twice)
 
 ### Observability
 - **Latency Percentiles**: p50, p95, p99 computed in real-time
@@ -212,7 +215,7 @@ ArQueue/
 │       ├── throughput.ts # Jobs/min test
 │       ├── latency.ts    # p95 measurement
 │       ├── burst.ts      # Burst traffic test
-│       └── chaos.ts      # Zero-loss verification
+│       └── chaos.ts      # Job-loss check (kill workers by hand while it runs)
 └── dashboard/          # Simple monitoring UI
     └── index.html
 ```
